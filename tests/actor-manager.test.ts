@@ -1735,6 +1735,141 @@ describe("ActorManager", () => {
     });
   });
 
+  it("restores a registry without rewriting it or refreshing all owners per actor", async () => {
+    const { root, mesh, identity, meshConfig, agents } = setup();
+    const actorRoot = path.join(root, "restored-actors");
+    fs.mkdirSync(actorRoot);
+    const registry = new ActorRegistryStore(actorRoot);
+    const records = Array.from({ length: 20 }, (_, index) => ({
+      id: index.toString(16).padStart(32, "0"),
+      name: `restored-${index}`,
+      instructions: "Observe.",
+      rootId: identity.id,
+      status: "idle",
+      createdAt: 1,
+    }));
+    registry.write(records);
+    const originalFingerprint = registry.fingerprint();
+    const putMany = vi.spyOn(mesh, "putMany");
+    const canManageActor = vi.fn((id: string) => id === records[0]!.id ? false : undefined);
+    const restored = new ActorManager("test", identity, mesh, meshConfig, agents, () => {}, {
+      actorRoot,
+      persistent: true,
+      canManageActor,
+      claimResidency: "session",
+    });
+    actorManagers.push(restored);
+
+    expect(canManageActor.mock.calls.length).toBeLessThanOrEqual(records.length * 2);
+    expect(restored.list()).toHaveLength(records.length);
+    expect(registry.fingerprint()).toBe(originalFingerprint);
+    expect(putMany).toHaveBeenCalledTimes(1);
+    putMany.mockRestore();
+    expect(mesh.listAll("actors/test/").map(({ key }) => key)).toEqual(
+      records.slice(1).map(({ id }) => `actors/test/${id}`),
+    );
+  });
+
+  it("reloads a peer write that replaced the registry during startup", () => {
+    const { root, mesh, identity, meshConfig, agents } = setup();
+    const actorRoot = path.join(root, "shared-actors");
+    fs.mkdirSync(actorRoot);
+    const registry = new ActorRegistryStore(actorRoot);
+    const record = {
+      id: "a".repeat(32), name: "initial", instructions: "Observe.", rootId: identity.id, createdAt: 1,
+    };
+    registry.write([record]);
+    const read = ActorRegistryStore.prototype.read;
+    const peerWrite = vi.spyOn(ActorRegistryStore.prototype, "read").mockImplementationOnce(function (this: ActorRegistryStore) {
+      const snapshot = read.call(this);
+      registry.write([record, { ...record, id: "b".repeat(32), name: "peer-added" }]);
+      return snapshot;
+    });
+    const restored = new ActorManager("test", identity, mesh, meshConfig, agents, () => {}, { actorRoot, persistent: true });
+    actorManagers.push(restored);
+    peerWrite.mockRestore();
+    expect(restored.list().map(({ name }) => name)).toEqual(["initial", "peer-added"]);
+  });
+
+  it("persists a legacy actor's lineage before another root can restore it as its own", async () => {
+    const { root, mesh, identity, meshConfig, agents } = setup();
+    const actorRoot = path.join(root, "legacy-actors");
+    fs.mkdirSync(actorRoot);
+    const registry = new ActorRegistryStore(actorRoot);
+    const id = "a".repeat(32);
+    registry.write([{ id, name: "legacy", instructions: "Observe.", createdAt: 1 }]);
+    const restore = (owner: MeshIdentity) => {
+      const manager = new ActorManager(owner.sessionId!, owner, mesh, meshConfig, agents, () => {}, {
+        actorRoot,
+        persistent: true,
+        claimResidency: "session",
+        canManageActor: () => undefined,
+      });
+      actorManagers.push(manager);
+      return manager;
+    };
+
+    const first = restore(identity);
+    expect(registry.records()).toMatchObject([{ id, rootId: identity.id, adoptedAt: expect.any(Number) }]);
+    expect(mesh.get(`actors/test/${id}`)).toBeUndefined();
+    const second = restore({ ...identity, id: "session:other", sessionId: "other" });
+    await waitFor(() => first.listOwned().some((actor) => actor.id === id));
+    expect(second.listOwned()).toEqual([]);
+  });
+
+  it("claims an unbound legacy actor under lock when a foreign owner disappears", async () => {
+    const { root, mesh, identity, meshConfig, agents } = setup();
+    const actorRoot = path.join(root, "waiting-legacy-actors");
+    fs.mkdirSync(actorRoot);
+    const registry = new ActorRegistryStore(actorRoot);
+    const id = "c".repeat(32);
+    registry.write([{ id, name: "legacy", instructions: "Observe.", createdAt: 1 }]);
+    let foreignOwner = true;
+    const restored = new ActorManager("test", identity, mesh, meshConfig, agents, () => {}, {
+      actorRoot,
+      persistent: true,
+      claimResidency: "session",
+      canManageActor: () => foreignOwner ? false : undefined,
+    });
+    actorManagers.push(restored);
+    expect(restored.listOwned()).toEqual([]);
+    expect(registry.records()[0]).not.toHaveProperty("rootId");
+
+    foreignOwner = false;
+    expect(restored.listOwned()).toEqual([]);
+    await waitFor(() => restored.listOwned().some((actor) => actor.id === id));
+    expect(registry.records()).toMatchObject([{ id, rootId: identity.id, adoptedAt: expect.any(Number) }]);
+  });
+
+  it("leaves a legacy actor passive if another root binds the lineage first", async () => {
+    const { root, mesh, identity, meshConfig, agents } = setup();
+    const actorRoot = path.join(root, "racing-legacy-actors");
+    fs.mkdirSync(actorRoot);
+    const registry = new ActorRegistryStore(actorRoot);
+    const record = { id: "b".repeat(32), name: "legacy", instructions: "Observe.", createdAt: 1 };
+    registry.write([record]);
+    const entries = ActorRegistryStore.prototype.entries;
+    const peerRoot = "session:peer";
+    const raced = vi.spyOn(ActorRegistryStore.prototype, "entries").mockImplementationOnce(function (this: ActorRegistryStore) {
+      registry.write([{ ...record, rootId: peerRoot }]);
+      return entries.call(this);
+    });
+    const restored = new ActorManager("test", identity, mesh, meshConfig, agents, () => {}, {
+      actorRoot,
+      persistent: true,
+      claimResidency: "session",
+      canManageActor: () => undefined,
+      lineageAlive: (rootId) => rootId === peerRoot,
+    });
+    actorManagers.push(restored);
+    raced.mockRestore();
+
+    expect(restored.listOwned()).toEqual([]);
+    await waitFor(() => restored.list().some((actor) => actor.rootId === peerRoot));
+    expect(registry.records()).toMatchObject([{ id: record.id, rootId: peerRoot }]);
+    expect(mesh.get(`actors/test/${record.id}`)).toBeUndefined();
+  });
+
   it("resumes a Claude Code session after a persistent actor is restored", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-fabric-claude-actor-"));
     roots.push(root);

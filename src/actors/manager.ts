@@ -13,7 +13,7 @@ import {
   type FabricMeshConfig,
   type FabricRetentionConfig,
 } from "../config.js";
-import { MeshAppendUnconfirmedError, MeshStore, type MeshEvent, type MeshIdentity } from "../mesh/store.js";
+import { MeshAppendUnconfirmedError, MeshStore, type MeshEvent, type MeshIdentity, type MeshStatePutInput } from "../mesh/store.js";
 import type { FabricMainAgentTarget } from "../main-agent.js";
 import type { FabricParticipantResidency } from "../topology/types.js";
 import { AgentManager } from "../agents/manager.js";
@@ -232,6 +232,8 @@ export class ActorManager {
   readonly #locallyCreated = new Set<string>();
   readonly #ceded = new Set<string>();
   readonly #ownership = new Map<string, boolean>();
+  readonly #unboundLegacyActors = new WeakSet<ManagedActor>();
+  readonly #legacyClaimsInFlight = new WeakSet<ManagedActor>();
   // Lineage rootIds as last read from / written to the registry on disk.
   // Adoption compares against this snapshot so two racing adopters cannot
   // both move the same dead lineage: only the first fenced write succeeds.
@@ -306,11 +308,8 @@ export class ActorManager {
       sessionId,
       this.#persistent && meshConfig.enabled ? this.#actorRoot : undefined,
     );
-    if (this.#persistent && meshConfig.enabled) this.#loadActors();
     this.#registryFingerprint = this.#registry.fingerprint();
-    for (const actor of this.#actors.values()) {
-      this.#ownership.set(actor.id, this.#ownershipDecision(actor.id));
-    }
+    if (this.#persistent && meshConfig.enabled) this.#loadActors();
     this.#acquireCapabilityView = options.acquireCapabilityView;
     this.#sweepRetainedRuns();
     this.#retentionTimer = setInterval(() => this.#sweepRetainedRuns(), RETENTION_SWEEP_INTERVAL_MS);
@@ -1183,7 +1182,7 @@ export class ActorManager {
     this.#listeners.clear();
     if (this.#persistent) {
       this.#refreshOwnership();
-      const owned = [...this.#actors.values()].filter((actor) => this.#canManage(actor.id));
+      const owned = [...this.#actors.values()].filter((actor) => this.#canManageCached(actor.id));
       for (const actor of owned) {
         actor.abortController?.abort();
         for (const item of actor.queue.splice(0)) {
@@ -1790,7 +1789,7 @@ export class ActorManager {
     if (this.#closing) return;
     this.#refreshOwnership();
     for (const actor of this.#actors.values()) {
-      if (this.#canManage(actor.id)) this.#logs.pruneRuns(actor, now);
+      if (this.#canManageCached(actor.id)) this.#logs.pruneRuns(actor, now);
     }
   }
 
@@ -1802,25 +1801,67 @@ export class ActorManager {
     if (!this.#canManage(actor.id)) return;
     this.#emitChange();
     await this.#saveActors();
-    await this.mesh
-      .put({
-        key: this.#presenceKey(actor.id),
-        value: this.#publicInfo(actor),
-        identity: this.identity,
-      })
-      .catch(() => undefined);
+    await this.#writePresence(actor);
   }
 
   async #publishBindingView(actor: ManagedActor): Promise<void> {
     this.#emitChange();
     if (!this.#canManage(actor.id)) return;
-    await this.mesh
-      .put({
-        key: this.#presenceKey(actor.id),
-        value: this.#publicInfo(actor),
-        identity: this.identity,
-      })
-      .catch(() => undefined);
+    await this.#writePresence(actor);
+  }
+
+  async #writePresence(actor: ManagedActor): Promise<void> {
+    await this.mesh.put(this.#presenceUpdate(actor)).catch(() => undefined);
+  }
+
+  #presenceUpdate(actor: ManagedActor): MeshStatePutInput {
+    return {
+      key: this.#presenceKey(actor.id),
+      value: this.#publicInfo(actor),
+      identity: this.identity,
+    };
+  }
+
+  /** A restored legacy actor stays passive until its lineage is claimed in the registry. */
+  async #claimLegacyLineage(actors: readonly ManagedActor[]): Promise<ManagedActor[]> {
+    const candidates = new Map(actors.map((actor) => [actor.id, actor]));
+    const claimed: ManagedActor[] = [];
+    for (const actor of actors) this.#legacyClaimsInFlight.add(actor);
+    let adoptedAt = 0;
+    try {
+      await this.#registry.withLock(() => {
+        if (this.#closing) return;
+        adoptedAt = Date.now();
+        const entries = this.#registry.entries().map((entry) => {
+          if (!isActorRegistryRecord(entry) || typeof entry.rootId === "string") return entry;
+          const actor = candidates.get(entry.id);
+          if (!actor || this.#actors.get(actor.id) !== actor || !this.#ownershipDecision(actor.id, true)) return entry;
+          claimed.push(actor);
+          return { ...entry, rootId: actor.rootId, adoptedAt };
+        });
+        if (claimed.length > 0) this.#registry.write(entries);
+      }, this.#adoptionAbort.signal);
+    } catch {
+      claimed.length = 0;
+    }
+    for (const actor of actors) this.#legacyClaimsInFlight.delete(actor);
+    if (claimed.length !== actors.length) this.#registryFingerprint = undefined;
+    return claimed.filter((actor) => {
+      this.#unboundLegacyActors.delete(actor);
+      actor.adoptedAt = adoptedAt;
+      this.#persistedRoots.set(actor.id, actor.rootId);
+      const owned = !this.#closing && this.#actors.get(actor.id) === actor && this.#ownershipDecision(actor.id);
+      if (owned) this.#ownership.set(actor.id, true);
+      return owned;
+    });
+  }
+
+  async #announceRestoredActors(actors: readonly ManagedActor[], legacyActors: readonly ManagedActor[]): Promise<void> {
+    const claimed = legacyActors.length > 0 ? await this.#claimLegacyLineage(legacyActors) : [];
+    if (this.#closing) return;
+    const owned = [...actors, ...claimed].filter((actor) => this.#actors.get(actor.id) === actor && this.#canManageCached(actor.id));
+    await this.mesh.putMany(owned.map((actor) => this.#presenceUpdate(actor)));
+    if (claimed.length > 0) this.#emitChange();
   }
 
   #emitChange(): void {
@@ -1916,29 +1957,22 @@ export class ActorManager {
       return; // Keep both the current actors and the fingerprint retryable.
     }
     this.#registryFingerprint = fingerprint;
-    const owned = new Set<string>();
     for (const [id, actor] of this.#actors) {
       // A lost actor must remain reachable until refresh aborts it and its
       // drain settles. Never replace a still-live instance during a sync.
-      if (this.#ownershipDecision(id) || this.#ownership.get(id) || actor.drain) {
-        owned.add(id);
-        continue;
-      }
+      if (this.#ownershipDecision(id) || this.#ownership.get(id) || actor.drain) continue;
       actor.abortController?.abort();
       this.#actors.delete(id);
       this.#ownership.delete(id);
       this.#locallyCreated.delete(id);
     }
     this.#loadActors(true, parsed);
-    for (const actor of this.#actors.values()) {
-      if (!owned.has(actor.id)) {
-        this.#ownership.set(actor.id, this.#ownershipDecision(actor.id));
-      }
-    }
   }
 
   #loadActors(onlyMissing = false, snapshot?: unknown, adoption?: { target: ManagedActor; commit: () => void }): boolean {
     let added = 0;
+    const ownedActors: ManagedActor[] = [];
+    const legacyActors: ManagedActor[] = [];
     let parsed: unknown = snapshot;
     if (snapshot === undefined) {
       try {
@@ -2088,7 +2122,14 @@ export class ActorManager {
       }
       this.#actors.set(actor.id, actor);
       added++;
-      void this.#publishPresence(actor).catch(() => undefined);
+      const needsLineage = typeof record.rootId !== "string";
+      if (needsLineage) this.#unboundLegacyActors.add(actor);
+      const eligible = this.#ownershipDecision(actor.id, true);
+      this.#ownership.set(actor.id, eligible && !needsLineage);
+      if (eligible) (needsLineage ? legacyActors : ownedActors).push(actor);
+    }
+    if (ownedActors.length > 0 || legacyActors.length > 0) {
+      void this.#announceRestoredActors(ownedActors, legacyActors).catch(() => undefined);
     }
     if (added > 0) this.#emitChange();
     return !adoption;
@@ -2201,9 +2242,10 @@ export class ActorManager {
     }
   }
 
-  #ownershipDecision(id: string): boolean {
+  #ownershipDecision(id: string, allowUnboundLegacy = false): boolean {
     if (this.#ceded.has(id)) return false;
     const actor = this.#actors.get(id);
+    if (!allowUnboundLegacy && actor && this.#unboundLegacyActors.has(actor)) return false;
     const decision = this.#canManageActor?.(id);
 
     // The participant directory is authoritative when it has a live opinion.
@@ -2350,7 +2392,14 @@ export class ActorManager {
   #refreshOwnership(): void {
     if (!this.#canManageActor || this.#reloadingOwnership) return;
     const acquired: ManagedActor[] = [];
+    const legacyActors: ManagedActor[] = [];
     for (const actor of this.#actors.values()) {
+      if (this.#unboundLegacyActors.has(actor)) {
+        if (!this.#closing && !this.#legacyClaimsInFlight.has(actor) && this.#ownershipDecision(actor.id, true)) {
+          legacyActors.push(actor);
+        }
+        continue;
+      }
       const previous = this.#ownership.get(actor.id) ?? false;
       const next = this.#ownershipDecision(actor.id);
       if (previous && !next) {
@@ -2370,6 +2419,9 @@ export class ActorManager {
       } else if (!previous && next) {
         acquired.push(actor);
       }
+    }
+    if (legacyActors.length > 0) {
+      void this.#announceRestoredActors([], legacyActors).catch(() => undefined);
     }
     this.#scheduleAdoptions();
     if (acquired.length === 0 || this.#closing) return;
