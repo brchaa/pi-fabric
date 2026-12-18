@@ -263,11 +263,19 @@ describe("ParticipantDirectory", () => {
     ]);
 
     await directory.start();
+    const listAll = vi.spyOn(directory.mesh, "listAll");
+    const get = vi.spyOn(directory.mesh, "get");
     expect(directory.get("actor:legacy")).toMatchObject({
       ownerHostId: oldIdentity.id,
       controlProtocol: "legacy",
       local: false,
     });
+    expect(directory.get("actor:missing")).toBeUndefined();
+    expect(listAll.mock.calls).toEqual([["sessions/"], ["sessions/"]]);
+    expect(get).toHaveBeenCalledWith("actors/old-session/actor:legacy");
+    expect(get).toHaveBeenCalledWith("actors/old-session/actor:missing");
+    listAll.mockRestore();
+    get.mockRestore();
 
     await mesh.delete({ key: session.key, ifVersion: session.version });
     await directory.refresh();

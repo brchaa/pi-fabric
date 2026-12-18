@@ -527,28 +527,29 @@ export class ParticipantDirectory implements FabricParticipantSource {
 
   get(id: string, now = Date.now()): FabricParticipantInfo | undefined {
     const target = id === "main" ? this.options.rootId : id;
-    if (this.options.enabled) {
-      const participant = this.#participant(target);
-      if (participant) {
-        const entry = this.mesh.get(keyFor(HOST_PREFIX, participant.ownerHostId));
-        const owner = entry && hostFromEntry(entry);
-        if (owner && liveOwner(participant, new Map([[owner.id, owner]]), now)) {
-          const heartbeat =
-            participant.kind === "root" && owner.identity.id === participant.ownerIdentityId
-              ? owner.updatedAt
-              : 0;
-          return {
-            ...participant,
-            ...(heartbeat > participant.updatedAt ? { updatedAt: heartbeat } : {}),
-            local: participant.ownerHostId === this.options.hostId,
-            stale: false,
-          };
-        }
+    if (!this.options.enabled) {
+      if (target === this.options.identity.id) return this.self(now);
+      const local = this.#localRecords.get(target);
+      return local && { ...local, local: true, stale: false };
+    }
+    const participant = this.#participant(target);
+    if (participant) {
+      const entry = this.mesh.get(keyFor(HOST_PREFIX, participant.ownerHostId));
+      const owner = entry && hostFromEntry(entry);
+      if (owner && liveOwner(participant, new Map([[owner.id, owner]]), now)) {
+        const heartbeat =
+          participant.kind === "root" && owner.identity.id === participant.ownerIdentityId
+            ? owner.updatedAt
+            : 0;
+        return {
+          ...participant,
+          ...(heartbeat > participant.updatedAt ? { updatedAt: heartbeat } : {}),
+          local: participant.ownerHostId === this.options.hostId,
+          stale: false,
+        };
       }
     }
-    // Preserve local-only behavior and legacy fallback when no live canonical
-    // record exists. Normal polling needs only the participant and its owner.
-    return this.list({ scope: "project" }, now).find((participant) => participant.id === target);
+    return this.#legacyParticipant(target, now);
   }
 
   #participant(id: string): FabricParticipantRecord | undefined {
@@ -1077,6 +1078,39 @@ export class ParticipantDirectory implements FabricParticipantSource {
       }
     }
     return undefined;
+  }
+
+  #legacyRoots(now: number): Map<string, FabricParticipantInfo> {
+    return new Map(this.mesh.listAll(LEGACY_SESSION_PREFIX).flatMap((entry) => {
+      const root = legacyRootFromEntry(entry, this.options.rootId, now);
+      return root ? [[root.id, root] as const] : [];
+    }));
+  }
+
+  /** Resolve only the requested legacy participant, with the same precedence as project listing. */
+  #legacyParticipant(id: string, now: number): FabricParticipantInfo | undefined {
+    const roots = this.#legacyRoots(now);
+    const root = roots.get(id);
+    if (root) return root;
+
+    let first: { key: string; participant: FabricParticipantInfo } | undefined;
+    for (const { sessionId } of roots.values()) {
+      if (!sessionId) continue;
+      const key = `${LEGACY_ACTOR_PREFIX}${sessionId}/${id}`;
+      let entry: MeshStateEntry | undefined;
+      try {
+        entry = this.mesh.get(key);
+      } catch {
+        return this.#legacyActorEntries(roots)
+          .map((candidate) => legacyActorFromEntry(candidate, roots))
+          .find((candidate) => candidate?.id === id);
+      }
+      const participant = entry && legacyActorFromEntry(entry, roots);
+      if (participant?.id === id && (!first || key.localeCompare(first.key) < 0)) {
+        first = { key, participant };
+      }
+    }
+    return first?.participant;
   }
 
   /**
