@@ -188,17 +188,15 @@ describe("ParticipantDirectory", () => {
       rootRecord(identity.id, identity.id, "slow"),
       agentRecord("agent:slow", identity.id, identity.id, identity.id),
     ]);
-    const publish = directory.mesh.put.bind(directory.mesh);
-    // A contended Windows mesh makes each participant write outlast the 300ms
-    // lease; the host lease must still be fresh once the refresh completes.
-    vi.spyOn(directory.mesh, "put").mockImplementation(async (input) => {
-      if (input.key.startsWith("topology/participants/")) {
-        await new Promise((resolve) => setTimeout(resolve, 350));
-      }
-      return publish(input);
+    const publish = directory.mesh.putMany.bind(directory.mesh);
+    const delay = vi.fn(() => new Promise<void>((resolve) => setTimeout(resolve, 350)));
+    vi.spyOn(directory.mesh, "putMany").mockImplementation(async (inputs) => {
+      if (inputs.some(({ key }) => key.startsWith("topology/participants/"))) await delay();
+      return publish(inputs);
     });
 
     await directory.start();
+    expect(delay).toHaveBeenCalledTimes(1);
 
     expect(directory.get("agent:slow")).toMatchObject({
       capabilities: ["steer", "followUp", "stop"],

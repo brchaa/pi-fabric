@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { FabricMainAgentInfo } from "../main-agent.js";
-import { MeshStore, type MeshIdentity, type MeshStateEntry } from "../mesh/store.js";
+import { MeshStore, type MeshIdentity, type MeshStateEntry, type MeshStatePutInput } from "../mesh/store.js";
 import type {
   FabricDepartedListOptions,
   FabricDepartedParticipant,
@@ -490,14 +490,7 @@ export class ParticipantDirectory implements FabricParticipantSource {
         stale,
       });
     }
-    const legacyRoots = new Map(
-      this.mesh
-        .listAll(LEGACY_SESSION_PREFIX)
-        .flatMap((entry) => {
-          const root = legacyRootFromEntry(entry, this.options.rootId, now);
-          return root ? [[root.id, root] as const] : [];
-        }),
-    );
+    const legacyRoots = this.#legacyRoots(now);
     if (options.scope !== "local" && options.scope !== "lineage") {
       if (!options.kinds || options.kinds.includes("root")) {
         for (const root of legacyRoots.values()) {
@@ -772,8 +765,6 @@ export class ParticipantDirectory implements FabricParticipantSource {
     // A record write that fails, for example on mesh lock contention, must not
     // also skip the lease below: peers would read this live host as stale.
     let recordError: unknown;
-    const isMeshLockTimeout = (error: unknown): boolean =>
-      error instanceof Error && /Timed out waiting for the Fabric mesh lock/.test(error.message);
 
     const root = [...desired.values()].find(
       (participant) => participant.kind === "root" && participant.id === this.options.rootId,
@@ -821,14 +812,7 @@ export class ParticipantDirectory implements FabricParticipantSource {
         return participant?.ownerHostId === this.options.hostId ? [{ entry, participant }] : [];
       });
     const existingById = new Map(existing.map((item) => [item.participant.id, item]));
-    const legacyRoots = new Map(
-      this.mesh
-        .listAll(LEGACY_SESSION_PREFIX)
-        .flatMap((entry) => {
-          const root = legacyRootFromEntry(entry, this.options.rootId, now);
-          return root ? [[root.id, root] as const] : [];
-        }),
-    );
+    const legacyRoots = this.#legacyRoots(now);
     const legacyActorOwners = new Map(
       this.#legacyActorEntries(legacyRoots)
         .flatMap((entry) => {
@@ -836,13 +820,16 @@ export class ParticipantDirectory implements FabricParticipantSource {
           return actor ? [[actor.id, actor.ownerIdentityId] as const] : [];
         }),
     );
+    const updates: MeshStatePutInput[] = [];
     for (const record of desired.values()) {
       const current = existingById.get(record.id);
       // Liveness comes from the host lease written below, so a renew does not
       // rewrite a participant whose only change is its updatedAt stamp.
       if (current && sameExceptUpdatedAt(current.participant, record)) continue;
       const key = keyFor(PARTICIPANT_PREFIX, record.id);
-      const occupied = current?.entry ?? this.mesh.get(key);
+      const { entry: occupied, version } = current
+        ? { entry: current.entry, version: current.entry.version }
+        : this.mesh.getWithVersion(key);
       const occupiedParticipant = occupied && participantFromEntry(occupied);
       const legacyOwner = record.kind === "actor" ? legacyActorOwners.get(record.id) : undefined;
       if (!occupiedParticipant && legacyOwner && legacyOwner !== this.options.identity.id) {
@@ -859,22 +846,24 @@ export class ParticipantDirectory implements FabricParticipantSource {
           continue;
         }
       }
-      let lockTimedOut = false;
-      await this.mesh.put({
+      updates.push({
         key,
         value: record,
         identity: this.options.identity,
-        ...(occupied ? { ifVersion: occupied.version } : {}),
-      }).catch((error: unknown) => {
-        const latest = this.mesh.get(key);
-        const latestParticipant = latest && participantFromEntry(latest);
-        if (latestParticipant && latestParticipant.ownerHostId !== this.options.hostId) return;
-        throw error;
-      }).catch((error: unknown) => {
-        recordError ??= error;
-        if (isMeshLockTimeout(error)) lockTimedOut = true;
+        ifVersion: version,
       });
-      if (lockTimedOut) break;
+    }
+    try {
+      const results = updates.length > 0 ? await this.mesh.putMany(updates) : [];
+      for (const [index, result] of results.entries()) {
+        if (result.status === "fulfilled") continue;
+        const latest = this.mesh.get(updates[index]!.key);
+        const participant = latest && participantFromEntry(latest);
+        if (participant && participant.ownerHostId !== this.options.hostId) continue;
+        recordError ??= result.reason;
+      }
+    } catch (error) {
+      recordError ??= error;
     }
     for (const { entry, participant } of existing) {
       if (desired.has(participant.id)) continue;

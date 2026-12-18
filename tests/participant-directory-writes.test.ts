@@ -40,14 +40,15 @@ const setup = (heartbeatMs: number) => {
   }]);
   directories.push(directory);
   const puts = vi.spyOn(mesh, "put");
-  const keys = () => new Set(puts.mock.calls.map(([input]) => input.key.replace(/\/[^/]*$/, "/*")));
+  const batches = vi.spyOn(mesh, "putMany");
+  const keys = () => new Set(batches.mock.calls.flatMap(([inputs]) => inputs.map((input) => input.key.replace(/\/[^/]*$/, "/*"))));
   // Participant and host keys are hashed ids; each family holds one record here.
   const only = (prefix: string) => {
     const entries = mesh.listAll(prefix);
     expect(entries).toHaveLength(1);
     return entries[0]!;
   };
-  return { mesh, state, directory, puts, keys, only };
+  return { mesh, state, directory, puts, batches, keys, only };
 };
 
 describe("ParticipantDirectory writes", () => {
@@ -57,22 +58,40 @@ describe("ParticipantDirectory writes", () => {
     expect([...keys()]).toEqual(expect.arrayContaining(["sessions/*", "topology/hosts/*", "topology/participants/*"]));
   });
 
-  it("writes nothing for event refreshes that only change timestamps", async () => {
-    const { directory, puts } = setup(60_000);
+  it("publishes resumed participants in one batch, apart from the host lease", async () => {
+    const { directory, batches, mesh } = setup(60_000);
+    directory.registerSource(() => Array.from({ length: 10 }, (_, index): FabricParticipantRecord => ({
+      format: 1, id: `actor-${index}`, kind: "actor", rootId: identity.id, ownerHostId: identity.id,
+      ownerIdentityId: identity.id, parentId: identity.id, name: `actor-${index}`, status: "idle",
+      runner: "pi", transport: "host", capabilities: [], startedAt: 1, updatedAt: 2, controlProtocol: "v1",
+    })));
     await directory.refresh();
-    puts.mockClear();
+
+    const participantBatches = batches.mock.calls.filter(([inputs]) =>
+      inputs.some(({ key }) => key.startsWith("topology/participants/")),
+    );
+    expect(participantBatches).toHaveLength(1);
+    expect(participantBatches[0]?.[0]).toHaveLength(11);
+    expect(directory.list({ scope: "project", kinds: ["actor"] })).toHaveLength(10);
+    expect(mesh.listAll("topology/hosts/")).toHaveLength(1);
+  });
+
+  it("writes nothing for event refreshes that only change timestamps", async () => {
+    const { directory, batches } = setup(60_000);
+    await directory.refresh();
+    batches.mockClear();
     for (let index = 0; index < 25; index++) {
       directory.scheduleRefresh();
       await settle();
     }
-    expect(puts).not.toHaveBeenCalled();
+    expect(batches).not.toHaveBeenCalled();
   });
 
   it("publishes a real change at once without renewing the lease", async () => {
-    const { mesh, state, directory, puts, keys, only } = setup(60_000);
+    const { mesh, state, directory, batches, keys, only } = setup(60_000);
     await directory.refresh();
     const lease = only("topology/hosts/");
-    puts.mockClear();
+    batches.mockClear();
     state.status = "running";
     directory.scheduleRefresh();
     await settle();
@@ -83,16 +102,16 @@ describe("ParticipantDirectory writes", () => {
   });
 
   it("renews from an event refresh once the last renewal is a heartbeat old", async () => {
-    const { directory, puts, keys, only } = setup(1_000);
+    const { directory, batches, keys, only } = setup(1_000);
     let now = 1_800_000_000_000;
     vi.spyOn(Date, "now").mockImplementation(() => now);
     await directory.refresh();
     const before = (only("topology/hosts/").value as { expiresAt: number }).expiresAt;
-    puts.mockClear();
+    batches.mockClear();
     now += 999;
     directory.scheduleRefresh();
     await settle();
-    expect(puts).not.toHaveBeenCalled();
+    expect(batches).not.toHaveBeenCalled();
     now += 1;
     directory.scheduleRefresh();
     await settle();
@@ -101,9 +120,9 @@ describe("ParticipantDirectory writes", () => {
   });
 
   it("runs a requested renewal after an in-flight event refresh", async () => {
-    const { directory, puts, keys } = setup(60_000);
+    const { directory, batches, keys } = setup(60_000);
     await directory.refresh();
-    puts.mockClear();
+    batches.mockClear();
     directory.scheduleRefresh();
     await Promise.resolve();
     await directory.refresh();
@@ -113,15 +132,15 @@ describe("ParticipantDirectory writes", () => {
   // A participant write that loses the mesh lock must not also skip the lease:
   // peers would then read this live session as stale and fail to route to it.
   it("renews the lease when a participant write fails", async () => {
-    const { mesh, state, directory, puts, only } = setup(60_000);
+    const { mesh, state, directory, batches, only } = setup(60_000);
     await directory.refresh();
     const before = only("topology/hosts/").version;
-    const put = MeshStore.prototype.put.bind(mesh);
-    puts.mockImplementation(async (input) => {
-      if (input.key.startsWith("topology/participants/")) {
+    const putMany = MeshStore.prototype.putMany.bind(mesh);
+    batches.mockImplementation(async (inputs) => {
+      if (inputs.some(({ key }) => key.startsWith("topology/participants/"))) {
         throw new Error("Timed out waiting for the Fabric mesh lock");
       }
-      return put(input);
+      return putMany(inputs);
     });
     state.status = "running";
     await expect(directory.refresh()).rejects.toThrow("Timed out waiting for the Fabric mesh lock");
@@ -129,7 +148,7 @@ describe("ParticipantDirectory writes", () => {
   });
 
   it("reaps a departed host when a participant write fails", async () => {
-    const { mesh, directory, puts } = setup(60_000);
+    const { mesh, directory, batches } = setup(60_000);
     vi.spyOn(Date, "now").mockReturnValue(1_800_000_000_000);
     const departed: MeshIdentity = { id: "session:departed", name: "departed", kind: "main" };
     const key = `topology/hosts/${createHash("sha256").update(departed.id).digest("hex")}`;
@@ -138,12 +157,12 @@ describe("ParticipantDirectory writes", () => {
       startedAt: 1, updatedAt: 1, expiresAt: 2,
     } });
     expect(mesh.get(key)?.value).toMatchObject({ id: departed.id, expiresAt: 2 });
-    const put = MeshStore.prototype.put.bind(mesh);
-    puts.mockImplementation(async (input) => {
-      if (input.key.startsWith("topology/participants/")) {
+    const putMany = MeshStore.prototype.putMany.bind(mesh);
+    batches.mockImplementation(async (inputs) => {
+      if (inputs.some(({ key }) => key.startsWith("topology/participants/"))) {
         throw new Error("Timed out waiting for the Fabric mesh lock");
       }
-      return put(input);
+      return putMany(inputs);
     });
 
     await expect(directory.refresh()).rejects.toThrow("Timed out waiting for the Fabric mesh lock");
