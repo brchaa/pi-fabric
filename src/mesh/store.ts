@@ -110,6 +110,13 @@ export interface MeshStateEntry {
   updatedBy: MeshIdentity;
 }
 
+export interface MeshStatePutInput {
+  key: string;
+  value: unknown;
+  identity: MeshIdentity;
+  ifVersion?: number;
+}
+
 interface MeshStateFile {
   format: 1 | 2;
   revisionFormat?: 2;
@@ -281,6 +288,8 @@ const readState = (filePath: string, maxBytes: number, recoverDamage = true): Me
   }
 };
 
+class MeshSnapshotCapacityError extends Error {}
+
 const atomicWrite = (
   filePath: string,
   value: unknown,
@@ -290,7 +299,7 @@ const atomicWrite = (
 ): void => {
   const serialized = JSON.stringify(value, null, indent);
   if (Buffer.byteLength(serialized, "utf8") > maxBytes) {
-    throw new Error(`Fabric mesh state exceeds ${maxBytes} bytes`);
+    throw new MeshSnapshotCapacityError(`Fabric mesh state exceeds ${maxBytes} bytes`);
   }
   writeFileAtomic(filePath, serialized, fsync ? { fsync: true, durabilityRoot: path.dirname(filePath) } : undefined);
 };
@@ -1118,6 +1127,18 @@ export class MeshStore {
     return Object.hasOwn(entries, key) ? jsonClone(entries[key]) : undefined;
   }
 
+  /** Read an entry and its CAS revision, including the retained revision of a deleted key. */
+  getWithVersion(key: string): { entry?: MeshStateEntry; version: number } {
+    this.#validateKey(key);
+    const state = this.#readCachedState();
+    if (Object.hasOwn(state.entries, key)) {
+      const entry = jsonClone(state.entries[key]!);
+      return { entry, version: entry.version };
+    }
+    const versions = state.versions;
+    return { version: versions && Object.hasOwn(versions, key) ? versions[key]! : 0 };
+  }
+
   list(prefix = "", limit = 100): MeshStateEntry[] {
     const boundedLimit = Math.max(1, Math.min(Math.floor(limit), this.maxReadEvents));
     return this.#listEntries(prefix).slice(0, boundedLimit).map((entry) => jsonClone(entry));
@@ -1137,40 +1158,72 @@ export class MeshStore {
       .sort((left, right) => left.key.localeCompare(right.key));
   }
 
-  async put(input: {
-    key: string;
-    value: unknown;
-    identity: MeshIdentity;
-    ifVersion?: number;
-  }): Promise<MeshStateEntry> {
-    const { key, value, identity, ifVersion } = input;
-    this.#validateKey(key);
-    const request = captureStoragePut({ key, value, identity, ifVersion }, this.maxEventBytes);
+  async put(input: MeshStatePutInput): Promise<MeshStateEntry> {
+    const result = (await this.putMany([input]))[0]!;
+    if (result.status === "rejected") throw result.reason;
+    return result.value;
+  }
+
+  /** Commit successful puts in input order, splitting a batch only when it cannot fit in one snapshot. */
+  async putMany(inputs: readonly MeshStatePutInput[]): Promise<PromiseSettledResult<MeshStateEntry>[]> {
+    if (inputs.length === 0) return [];
+    const requests = inputs.map((input): PromiseSettledResult<ReturnType<typeof captureStoragePut>> => {
+      try {
+        const { key, value, identity, ifVersion } = input;
+        this.#validateKey(key);
+        return { status: "fulfilled", value: captureStoragePut({ key, value, identity, ifVersion }, this.maxEventBytes) };
+      } catch (reason) {
+        return { status: "rejected", reason };
+      }
+    });
+    return this.#commitPuts(requests);
+  }
+
+  async #commitPuts(
+    requests: readonly PromiseSettledResult<ReturnType<typeof captureStoragePut>>[],
+  ): Promise<PromiseSettledResult<MeshStateEntry>[]> {
+    if (requests.every((request) => request.status === "rejected")) return [...requests];
     return this.#withLock(() => {
       const state = readState(this.#statePath, this.#maxStateBytes, false);
-      const slot = stateSlot(state, request.key);
-      const plan = request.transition(slot.present, slot.version, slot.highWater);
-      if (plan.kind !== "put") throw new Error("Invalid verified storage put plan");
-      const entry: MeshStateEntry = {
-        key: plan.key,
-        value: plan.value,
-        version: plan.version,
-        updatedAt: Date.now(),
-        updatedBy: plan.identity,
-      };
-      state.entries[plan.key] = entry;
-      state.versions ??= {};
-      state.versions[plan.key] = plan.version;
-      // Keep the envelope readable by existing hosts; revisionFormat marks the
-      // mandatory persistent clock without making old readers quarantine it.
-      state.format = 1;
-      state.revisionFormat = 2;
-      state.highWater = plan.highWater;
-      state.tombstoneOrder = (state.tombstoneOrder ?? []).filter((key) => key !== plan.key);
-      compactStateTombstones(state, this.#maxStateTombstones);
-      atomicWrite(this.#statePath, state, this.#maxStateBytes, this.durable);
-      this.#cacheState(state);
-      return jsonClone(entry);
+      let changed = false;
+      const results = requests.map((request): PromiseSettledResult<MeshStateEntry> => {
+        if (request.status === "rejected") return request;
+        const slot = stateSlot(state, request.value.key);
+        try {
+          const plan = request.value.transition(slot.present, slot.version, slot.highWater);
+          if (plan.kind !== "put") throw new Error("Invalid verified storage put plan");
+          const entry: MeshStateEntry = {
+            key: plan.key,
+            value: plan.value,
+            version: plan.version,
+            updatedAt: Date.now(),
+            updatedBy: plan.identity,
+          };
+          state.entries[plan.key] = entry;
+          state.versions ??= {};
+          state.versions[plan.key] = plan.version;
+          state.format = 1;
+          state.revisionFormat = 2;
+          state.highWater = plan.highWater;
+          changed = true;
+          return { status: "fulfilled", value: jsonClone(entry) };
+        } catch (reason) {
+          return { status: "rejected", reason };
+        }
+      });
+      if (changed) {
+        compactStateTombstones(state, this.#maxStateTombstones);
+        atomicWrite(this.#statePath, state, this.#maxStateBytes, this.durable);
+        this.#cacheState(state);
+      }
+      return results;
+    }).catch(async (reason: unknown) => {
+      if (!(reason instanceof MeshSnapshotCapacityError)) throw reason;
+      if (requests.length === 1) return [{ status: "rejected" as const, reason }];
+      const midpoint = Math.floor(requests.length / 2);
+      const first = await this.#commitPuts(requests.slice(0, midpoint));
+      const rest = await this.#commitPuts(requests.slice(midpoint));
+      return [...first, ...rest];
     });
   }
 

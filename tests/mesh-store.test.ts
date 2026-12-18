@@ -60,6 +60,60 @@ afterEach(() => {
   for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
 });
 
+describe("MeshStore batched puts", () => {
+  it("keeps per-key CAS results and commits successful entries in one state replacement", async () => {
+    const store = createStore();
+    const initial = await store.put({ key: "present", value: 1, identity });
+    const rename = vi.spyOn(fs, "renameSync");
+    const results = await store.putMany([
+      { key: "present", value: 2, identity, ifVersion: initial.version + 1 },
+      { key: "present", value: 3, identity, ifVersion: initial.version },
+      { key: "new", value: 4, identity, ifVersion: 0 },
+    ]);
+    expect(results).toMatchObject([
+      { status: "rejected", reason: expect.objectContaining({ message: expect.stringContaining("compare-and-swap") }) },
+      { status: "fulfilled", value: { key: "present", value: 3, version: initial.version + 1 } },
+      { status: "fulfilled", value: { key: "new", value: 4, version: initial.version + 2 } },
+    ]);
+    expect(rename.mock.calls.filter(([, target]) => target === path.join(store.root, "state.json"))).toHaveLength(1);
+    expect(new MeshStore(store.root, 64 * 1024, 100).get("new")?.value).toBe(4);
+  });
+
+  it("reads the tombstone revision for a fenced recreation", async () => {
+    const store = createStore();
+    const entry = await store.put({ key: "slot", value: 1, identity });
+    const deleted = await store.delete({ key: "slot", ifVersion: entry.version });
+    const snapshot = store.getWithVersion("slot");
+    expect(snapshot).toEqual({ version: deleted.version });
+    const successor = await store.put({ key: "slot", value: 2, identity, ifVersion: snapshot.version });
+    expect(store.getWithVersion("slot")).toEqual({ entry: successor, version: successor.version });
+    await expect(store.put({ key: "slot", value: 3, identity, ifVersion: snapshot.version })).rejects.toThrow("compare-and-swap");
+  });
+
+  it("uses the remaining snapshot capacity instead of rejecting all entries in an oversized batch", async () => {
+    const store = createStore({ maxStateBytes: 128 * 1024 });
+    await store.put({ key: "present", value: "x".repeat(4_000), identity });
+    const statuses = (await store.putMany([
+      { key: "a", value: "x".repeat(64_000), identity },
+      { key: "b", value: "x".repeat(64_000), identity },
+      { key: "c", value: 3, identity },
+    ])).map(({ status }) => status);
+    expect(statuses).toEqual(["fulfilled", "rejected", "fulfilled"]);
+    expect(store.get("a")).toBeDefined();
+    expect(store.get("b")).toBeUndefined();
+    expect(store.get("c")?.value).toBe(3);
+  });
+
+  it("validates the same captured key it commits", async () => {
+    const store = createStore();
+    const getKey = vi.fn().mockReturnValueOnce("safe").mockReturnValue("invalid key");
+    await expect(store.putMany([{ get key() { return getKey(); }, value: 1, identity }]))
+      .resolves.toMatchObject([{ status: "fulfilled", value: { key: "safe" } }]);
+    expect(getKey).toHaveBeenCalledTimes(1);
+    expect(store.get("safe")?.value).toBe(1);
+  });
+});
+
 describe("sequence-aware tail recovery", () => {
   it.each([false, true])("resumes after compaction (mid-log: %s)", async (midLog) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "tail-generation-"));
