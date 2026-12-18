@@ -576,6 +576,9 @@ async function loadNativeDurableExtensions(
   throw new Error(`Module does not export a pi-durable Extension: ${filePath}`);
 }
 
+/** Virtual model definitions whose route Pi's loader already bound to an initialized context. */
+const sdkContextBoundVirtualModels = new WeakSet<object>();
+
 /**
  * Load a Pi `ExtensionAPI` module ONCE per shard and return its `ExtensionFactory`
  * function (cached in memory so per-conversation instantiation costs ~0.02 ms).
@@ -583,6 +586,7 @@ async function loadNativeDurableExtensions(
 async function loadPiFactoryFromFile(
   filePath: string,
   cwd: string,
+  createContext: () => ExtensionContext,
 ): Promise<ExtensionFactory> {
   const ext = path.extname(filePath).toLowerCase();
   if (ext === ".js" || ext === ".mjs" || ext === ".cjs") {
@@ -638,6 +642,10 @@ async function loadPiFactoryFromFile(
     if (res.errors.length > 0) {
       throw new Error(res.errors.map((e) => e.error).join("; "));
     }
+    // Pi wraps every virtual model route as `model.route(request, runtime.createContext())`.
+    // The bridge loads extensions into a bare runtime that no session binds, so route needs
+    // the shard ExtensionContext injected here or it throws `notInitialized` at routing time.
+    rt.createContext = createContext;
     // Keep registrations made after the loader returns visible to the scoped instance.
     rt.refreshTools = () => {
       for (const loaded of res.extensions) {
@@ -651,6 +659,7 @@ async function loadPiFactoryFromFile(
       pi.registerProvider(reg.provider);
     }
     for (const reg of rt.pendingVirtualModelRegistrations) {
+      if (reg.definition && typeof reg.definition === "object") sdkContextBoundVirtualModels.add(reg.definition);
       (pi as unknown as { registerVirtualModel?: (def: unknown) => void }).registerVirtualModel?.(reg.definition);
     }
     for (const loaded of res.extensions) {
@@ -959,6 +968,7 @@ export async function createPiExtensionBridge(
 
   // 2. Load Pi ExtensionAPI factories ONCE per shard.
   const loadedFactories: LoadedPiFactory[] = [];
+  const createBridgeContext = (): ExtensionContext => makeExtensionContext(undefined, undefined);
   if (bridgeEnabled) {
     for (const entry of options.piExtensionFactories ?? []) {
       loadedFactories.push({
@@ -970,7 +980,7 @@ export async function createPiExtensionBridge(
     }
     for (const filePath of providerOnlyFilePaths) {
       try {
-        const factory = await loadPiFactoryFromFile(filePath, options.defaultCwd);
+        const factory = await loadPiFactoryFromFile(filePath, options.defaultCwd, createBridgeContext);
         loadedFactories.push({ id: filePath, sourcePath: filePath, providerOnly: true, factory });
       } catch (err) {
         errors.push({ path: filePath, error: err instanceof Error ? err.message : String(err) });
@@ -979,7 +989,7 @@ export async function createPiExtensionBridge(
     for (const filePath of scopedFilePaths) {
       if (providerOnlyFilePaths.has(filePath)) continue;
       try {
-        const factory = await loadPiFactoryFromFile(filePath, options.defaultCwd);
+        const factory = await loadPiFactoryFromFile(filePath, options.defaultCwd, createBridgeContext);
         loadedFactories.push({ id: filePath, sourcePath: filePath, providerOnly: false, factory });
       } catch (err) {
         errors.push({ path: filePath, error: err instanceof Error ? err.message : String(err) });
@@ -1021,11 +1031,43 @@ export async function createPiExtensionBridge(
     }
   };
 
+  // ModelRuntime resolves a virtual model by calling `route(request)` with no context.
+  // Pi's loader wraps routes to supply `runtime.createContext()`, but a natively imported
+  // extension registers its raw `route(request, ctx)`; bind the shard context there while
+  // keeping the definition as the route receiver.
+  const bindVirtualModelRoute = (definition: object): unknown => {
+    if (sdkContextBoundVirtualModels.has(definition)) return definition;
+    const source = definition as {
+      provider?: unknown;
+      id?: unknown;
+      name?: unknown;
+      thinkingLevels?: unknown;
+      contextWindow?: unknown;
+      maxTokens?: unknown;
+      input?: unknown;
+      route?: unknown;
+    };
+    if (typeof source.route !== "function") return definition;
+    // Project the schema fields through the original object so inherited or non-enumerable
+    // metadata still resolves; spread would drop it.
+    return {
+      provider: source.provider,
+      id: source.id,
+      name: source.name,
+      ...(source.thinkingLevels !== undefined ? { thinkingLevels: source.thinkingLevels } : {}),
+      ...(source.contextWindow !== undefined ? { contextWindow: source.contextWindow } : {}),
+      ...(source.maxTokens !== undefined ? { maxTokens: source.maxTokens } : {}),
+      ...(source.input !== undefined ? { input: source.input } : {}),
+      route: (request: unknown) =>
+        Reflect.apply(source.route as (...args: unknown[]) => unknown, definition, [request, createBridgeContext()]),
+    };
+  };
+
   const registerVirtualModelIntoModels = (definition: unknown): void => {
     if (!definition || typeof definition !== "object") return;
     if (options.modelRuntime && typeof options.modelRuntime.registerVirtualModel === "function") {
       try {
-        options.modelRuntime.registerVirtualModel(definition as never);
+        options.modelRuntime.registerVirtualModel(bindVirtualModelRoute(definition) as never);
         const provider = (definition as { provider?: unknown }).provider;
         if (typeof provider === "string") providersRegistered.add(provider);
       } catch {

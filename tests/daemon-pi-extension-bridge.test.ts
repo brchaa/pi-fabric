@@ -9,8 +9,10 @@ import {
   fauxToolCall,
 } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
+import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import {
   clearExtensionClassifierCache,
+  createPiExtensionBridge,
   decideDaemonExtensionBridge,
   discoverAndClassifyPiExtensions,
   FabricDaemonClient,
@@ -1436,5 +1438,120 @@ describe("End-to-end Pi ExtensionAPI -> pi-durable bridge inside FabricDaemonSer
     const settled = await client!.wait(conv.id, 15_000);
     expect(settled.status).toBe("done");
     expect(observed).toEqual(["session_start_ok"]);
+  });
+});
+
+describe("Bridged virtual models", () => {
+  async function createRouterFixture(root: string) {
+    const agentDir = path.join(root, "agent");
+    const workDir = path.join(root, "work");
+    fs.mkdirSync(agentDir, { recursive: true });
+    fs.mkdirSync(workDir, { recursive: true });
+
+    const modelRuntime = await ModelRuntime.create({
+      authPath: path.join(agentDir, "auth.json"),
+      modelsPath: null,
+      refreshOnCreate: false,
+    });
+    const faux = fauxProvider({
+      provider: "offline",
+      models: [{ id: "test", reasoning: false, input: ["text"] }],
+      tokensPerSecond: 100_000,
+    });
+    modelRuntime.registerNativeProvider({
+      ...faux.provider,
+      auth: {
+        apiKey: {
+          name: "Offline",
+          resolve: async () => ({ auth: { apiKey: "offline-key", headers: {} } }),
+        },
+      },
+    });
+    await modelRuntime.setRuntimeApiKey("offline", "offline-key");
+    await modelRuntime.getAvailable();
+    return { agentDir, workDir, modelRuntime };
+  }
+
+  async function bridgeAndResolve(
+    routerFile: string,
+    fixture: Awaited<ReturnType<typeof createRouterFixture>>,
+  ) {
+    const bridge = await createPiExtensionBridge({
+      agentDir: fixture.agentDir,
+      defaultCwd: fixture.workDir,
+      models: fixture.modelRuntime as unknown as Parameters<typeof createPiExtensionBridge>[0]["models"],
+      modelRuntime: fixture.modelRuntime,
+      builtInTools: new Map(),
+      discoverFromSettings: false,
+      piExtensionPaths: [routerFile],
+    });
+    expect(bridge.summary.errors).toEqual([]);
+    const virtual = fixture.modelRuntime.getModel("vm-ext", "auto");
+    expect(virtual).toBeDefined();
+    return fixture.modelRuntime.resolveModel(virtual!, [], { reason: "user", thinkingLevel: "off" });
+  }
+
+  it.each([".ts", ".mjs"])(
+    "gives bridged registerVirtualModel routes an initialized ExtensionContext (%s)",
+    async (extension) => {
+      const fixture = await createRouterFixture(makeTempDir("pf-bridge-vmodel-"));
+      const routerFile = path.join(fixture.agentDir, `virtual-router${extension}`);
+      fs.writeFileSync(
+        routerFile,
+        [
+          "export default function (pi) {",
+          "  pi.registerVirtualModel({",
+          '    provider: "vm-ext",',
+          '    id: "auto",',
+          '    name: "Auto",',
+          "    route(request, ctx) {",
+          '      if (this.id !== "auto") throw new Error("route receiver lost");',
+          '      const target = ctx.modelRegistry.find("offline", "test");',
+          '      if (!target) throw new Error("physical model missing from route context");',
+          '      return { model: target, thinkingLevel: "off", state: { routed: true } };',
+          "    },",
+          "  });",
+          "}",
+          "",
+        ].join("\n"),
+      );
+
+      const routed = await bridgeAndResolve(routerFile, fixture);
+      expect(routed.model.provider).toBe("offline");
+      expect(routed.model.id).toBe("test");
+      expect(routed.state).toEqual({ routed: true });
+    },
+  );
+
+  it("keeps inherited virtual model metadata for natively imported .mjs definitions", async () => {
+    const fixture = await createRouterFixture(makeTempDir("pf-bridge-vmodel-proto-"));
+    const routerFile = path.join(fixture.agentDir, "virtual-router-proto.mjs");
+    fs.writeFileSync(
+      routerFile,
+      [
+        "const definition = Object.create({",
+        "  get provider() {",
+        '    return "vm-ext";',
+        "  },",
+        "});",
+        "Object.assign(definition, {",
+        '  id: "auto",',
+        '  name: "Auto",',
+        "  route(request, ctx) {",
+        '    const target = ctx.modelRegistry.find("offline", "test");',
+        '    if (!target) throw new Error("physical model missing from route context");',
+        '    return { model: target, thinkingLevel: "off" };',
+        "  },",
+        "});",
+        "export default function (pi) {",
+        "  pi.registerVirtualModel(definition);",
+        "}",
+        "",
+      ].join("\n"),
+    );
+
+    const routed = await bridgeAndResolve(routerFile, fixture);
+    expect(routed.model.provider).toBe("offline");
+    expect(routed.model.id).toBe("test");
   });
 });
