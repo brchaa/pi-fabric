@@ -4,7 +4,7 @@ import path from "node:path";
 import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
 import type { Models } from "@earendil-works/pi-ai";
-import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ModelRuntime } from "@earendil-works/pi-coding-agent";
 import {
   AssistantEntry,
   createRegistry,
@@ -59,6 +59,7 @@ import {
 } from "./protocol.js";
 import {
   type PiExtensionBridge,
+  type PiExtensionBridgeOptions,
   type PiExtensionFactoryEntry,
 } from "./pi-extension-bridge.js";
 import {
@@ -204,6 +205,7 @@ function extractAnswerText(entry: { model?: readonly unknown[] } | undefined): s
 async function loadDefaultModelRuntime(agentDir: string): Promise<{
   models: Models;
   modelRuntime: ModelRuntime;
+  getSettings: ExtensionAPI["getSettings"];
   listModels: () => DaemonModelSummary[];
   defaultModel: () => ModelRef | undefined;
   refresh: () => Promise<void>;
@@ -256,6 +258,7 @@ async function loadDefaultModelRuntime(agentDir: string): Promise<{
   return {
     models: modelRuntime,
     modelRuntime,
+    getSettings: () => settings.getSettings(),
     listModels,
     defaultModel,
     refreshSnapshot: async () => {
@@ -338,7 +341,7 @@ export class DaemonShard {
     }
 
     let models: Models;
-    let modelRuntime: ModelRuntime | undefined;
+    let bridgeRuntime: Pick<PiExtensionBridgeOptions, "modelRuntime" | "getSettings"> = {};
     let listModels: () => DaemonModelSummary[];
     let defaultModel: () => ModelRef | undefined;
     let refreshModels: () => Promise<void>;
@@ -352,7 +355,7 @@ export class DaemonShard {
     } else {
       const loaded = await loadDefaultModelRuntime(options.agentDir);
       models = loaded.models;
-      modelRuntime = loaded.modelRuntime;
+      bridgeRuntime = { modelRuntime: loaded.modelRuntime, getSettings: loaded.getSettings };
       listModels = loaded.listModels;
       defaultModel = loaded.defaultModel;
       refreshModels = loaded.refresh;
@@ -678,7 +681,7 @@ export class DaemonShard {
         agentDir: options.agentDir,
         defaultCwd,
         models,
-        ...(modelRuntime ? { modelRuntime } : {}),
+        ...bridgeRuntime,
         builtInTools: builtInToolsMap,
         bridgeEnabled: options.bridgePiExtensions ?? true,
         discoverFromSettings: options.loadPiExtensions ?? !options.models,

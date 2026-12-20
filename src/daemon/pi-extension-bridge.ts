@@ -137,6 +137,8 @@ export interface PiExtensionBridgeOptions {
   models: Models;
   /** Real Pi SDK ModelRuntime when running with default models (enables registerProvider/registerNativeProvider). */
   modelRuntime?: ModelRuntime;
+  /** Supplies a fresh copy of the shard's effective Pi settings. Defaults to empty settings for standalone bridges. */
+  getSettings?: ExtensionAPI["getSettings"];
   /** Built-in coding tools already installed in the shard (used for `wrapTool` overrides like anchor-aware `read`). */
   builtInTools: ReadonlyMap<string, ToolRegistration>;
   /** Enable legacy Pi ExtensionAPI bridging (default true). */
@@ -646,6 +648,7 @@ async function loadPiFactoryFromFile(
     // The bridge loads extensions into a bare runtime that no session binds, so route needs
     // the shard ExtensionContext injected here or it throws `notInitialized` at routing time.
     rt.createContext = createContext;
+    rt.getSettings = pi.getSettings;
     // Keep registrations made after the loader returns visible to the scoped instance.
     rt.refreshTools = () => {
       for (const loaded of res.extensions) {
@@ -726,6 +729,7 @@ function createScopedExtensionApi(params: {
   onSetSessionName?: (name: string) => void;
   onGetSessionName?: () => string | undefined;
   pending: PendingNamespaces;
+  getSettings: ExtensionAPI["getSettings"];
   getAllToolNames: () => string[];
   getAllToolInfos?: () => ToolInfo[];
 }): { api: ExtensionAPI; instance: ScopedExtensionInstance } {
@@ -877,6 +881,7 @@ function createScopedExtensionApi(params: {
         child.on("error", (err) => resolve({ stdout, stderr: err.message, code: 1, killed: false }));
       });
     },
+    getSettings: params.getSettings,
     getActiveTools: () => params.getAllToolNames(),
     getAllTools: () =>
       params.getAllToolInfos
@@ -923,6 +928,7 @@ export async function createPiExtensionBridge(
   options: PiExtensionBridgeOptions,
 ): Promise<PiExtensionBridge> {
   const bridgeEnabled = options.bridgeEnabled ?? true;
+  const getSettings = options.getSettings ?? (() => ({}));
   const discoverFromSettings = options.discoverFromSettings ?? true;
   const maxCached = Math.max(8, options.maxCachedConversations ?? 256);
 
@@ -1152,6 +1158,7 @@ export async function createPiExtensionBridge(
       sourcePath: item.sourcePath,
       eventBus: probeBus,
       pending: probePending,
+      getSettings,
       onRegisterProvider: registerProviderIntoModels,
       onUnregisterProvider: unregisterProviderFromModels,
       onRegisterVirtualModel: registerVirtualModelIntoModels,
@@ -1724,6 +1731,7 @@ export async function createPiExtensionBridge(
         sourcePath: item.sourcePath,
         eventBus: state.eventBus,
         pending,
+        getSettings,
         onRegisterProvider: registerProviderIntoModels,
         onUnregisterProvider: unregisterProviderFromModels,
         onRegisterVirtualModel: registerVirtualModelIntoModels,

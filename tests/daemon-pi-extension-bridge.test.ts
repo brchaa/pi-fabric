@@ -1481,6 +1481,7 @@ describe("Bridged virtual models", () => {
       defaultCwd: fixture.workDir,
       models: fixture.modelRuntime as unknown as Parameters<typeof createPiExtensionBridge>[0]["models"],
       modelRuntime: fixture.modelRuntime,
+      getSettings: () => ({ retry: { maxRetries: 7 } }),
       builtInTools: new Map(),
       discoverFromSettings: false,
       piExtensionPaths: [routerFile],
@@ -1492,7 +1493,7 @@ describe("Bridged virtual models", () => {
   }
 
   it.each([".ts", ".mjs"])(
-    "gives bridged registerVirtualModel routes an initialized ExtensionContext (%s)",
+    "exposes Pi settings and the model registry to virtual model routes (%s)",
     async (extension) => {
       const fixture = await createRouterFixture(makeTempDir("pf-bridge-vmodel-"));
       const routerFile = path.join(fixture.agentDir, `virtual-router${extension}`);
@@ -1508,7 +1509,8 @@ describe("Bridged virtual models", () => {
           '      if (this.id !== "auto") throw new Error("route receiver lost");',
           '      const target = ctx.modelRegistry.find("offline", "test");',
           '      if (!target) throw new Error("physical model missing from route context");',
-          '      return { model: target, thinkingLevel: "off", state: { routed: true } };',
+          '      const maxRetries = pi.getSettings?.()?.retry?.maxRetries ?? 3;',
+          '      return { model: target, thinkingLevel: "off", state: { maxRetries } };',
           "    },",
           "  });",
           "}",
@@ -1519,7 +1521,7 @@ describe("Bridged virtual models", () => {
       const routed = await bridgeAndResolve(routerFile, fixture);
       expect(routed.model.provider).toBe("offline");
       expect(routed.model.id).toBe("test");
-      expect(routed.state).toEqual({ routed: true });
+      expect(routed.state).toEqual({ maxRetries: 7 });
     },
   );
 
