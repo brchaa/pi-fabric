@@ -122,6 +122,20 @@ async function startTestDaemon(
 }
 
 describe("Shared sharded pi-durable daemon", () => {
+  it("includes the provider failure in an unanswered model submission", async () => {
+    const offline = createOfflineModels(() =>
+      fauxAssistantMessage("", { stopReason: "error", errorMessage: "Virtual model route failed" }),
+    );
+    const { client, root } = await startTestDaemon(offline);
+    const { id } = await client.createConversation({ cwd: root, kind: "agent" });
+    await client.submit({ conversationId: id, content: "hello" });
+    expect(await client.wait(id, 10_000)).toMatchObject({
+      status: "unanswered",
+      reason: "model_error",
+      error: "Run unanswered: model_error: Virtual model route failed",
+    });
+  });
+
   it("authenticates clients, spreads conversations across shards, streams Chord deltas, and survives restart", async () => {
     const offline = createOfflineModels((ctx) => {
       const prompt = lastMessageText(ctx.messages);

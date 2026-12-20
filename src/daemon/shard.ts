@@ -1202,6 +1202,9 @@ export class DaemonShard {
           text = extractAnswerText(entry);
         } else if (settled.status === "unanswered") {
           error = `Run unanswered: ${settled.reason}`;
+          if (settled.reason === "model_error" && typeof settled.detail === "string" && settled.detail.trim()) {
+            error += `: ${settled.detail}`;
+          }
         }
 
         const summary = await this.getConversationSummary(externalId);
